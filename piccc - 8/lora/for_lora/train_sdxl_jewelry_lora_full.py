@@ -5,7 +5,7 @@ import math
 import time
 import shutil
 from pathlib import Path
-from collections import Counter
+from collections import Counter, deque
 
 import torch
 import torch.nn.functional as F
@@ -47,15 +47,15 @@ SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 RESUME_BASE_DIR.mkdir(parents=True, exist_ok=True)
 
 # ==============================================================================
-# 2. FULL TRAINING HYPERPARAMETERS (7 EPOCHS | FULL RTX 3060 12GB UTILIZATION)
+# 2. PRECISION TRAINING HYPERPARAMETERS (10 EPOCHS | LR = 5e-5 | FULL RTX 3060)
 # ==============================================================================
 SEED = 42
 RESOLUTION = 1024
-TRAIN_BATCH_SIZE = 2              # Maximizes RTX 3060 12GB VRAM (~8.5-9.2 GB peak)
+TRAIN_BATCH_SIZE = 2              # Maximizes RTX 3060 12GB VRAM (~9.7 GB peak)
 GRAD_ACCUM_STEPS = 2              # Effective batch size = 2 x 2 = 4 (1,069 steps/epoch)
-NUM_EPOCHS = 7                    # 7 Epochs = ~7,483 total optimizer steps
-LEARNING_RATE = 1e-4
-LR_WARMUP_STEPS = 200
+NUM_EPOCHS = 10                   # 10 Epochs = 10,690 total optimizer steps
+LEARNING_RATE = 5e-5              # Low precision LR for delicate filigree & facet learning
+LR_WARMUP_STEPS = 300             # Smooth warmup over first ~0.28 epochs
 WEIGHT_DECAY = 1e-2
 MAX_GRAD_NORM = 1.0
 
@@ -128,7 +128,17 @@ def build_full_dataloader(manifest_csv: Path):
         pin_memory=True,
         drop_last=False
     )
-    return loader, df
+
+    # Build a diverse list of validation rows (one per category) for rotating 1,000-step previews
+    val_rows = []
+    seen = set()
+    for _, r in df.iterrows():
+        ck = f"{r['brand']}/{r['category']}"
+        if ck not in seen:
+            seen.add(ck)
+            val_rows.append(r)
+
+    return loader, df, val_rows
 
 # ==============================================================================
 # 4. MIN-SNR GAMMA LOSS & SDXL TIME-IDS HELPER
@@ -145,7 +155,7 @@ def get_sdxl_time_ids(batch_size: int, device: str, dtype: torch.dtype):
     return add_time_ids.repeat(batch_size, 1)
 
 # ==============================================================================
-# 5. AUTO-RESUME STATE SAVE & LOAD (ATOMIC)
+# 5. AUTO-RESUME STATE SAVE & LOAD (ATOMIC & HYPERPARAMETER-VERIFIED)
 # ==============================================================================
 def save_resume_snapshot(unet, optimizer, lr_scheduler, scaler, global_step: int, reason: str = "periodic"):
     tmp_dir = RESUME_BASE_DIR / "tmp_resume_state"
@@ -157,9 +167,11 @@ def save_resume_snapshot(unet, optimizer, lr_scheduler, scaler, global_step: int
     peft_sd = {k: v.detach().cpu().contiguous() for k, v in get_peft_model_state_dict(unet).items()}
     save_file(peft_sd, str(tmp_dir / "lora_weights.safetensors"))
 
-    # 2. Save optimizer, LR scheduler, GradScaler, step counter, and RNG states
+    # 2. Save optimizer, LR scheduler, GradScaler, step counter, config signature, and RNG states
     state_payload = {
         "global_step": global_step,
+        "num_epochs": NUM_EPOCHS,
+        "learning_rate": LEARNING_RATE,
         "optimizer": optimizer.state_dict(),
         "lr_scheduler": lr_scheduler.state_dict(),
         "scaler": scaler.state_dict(),
@@ -183,6 +195,18 @@ def load_resume_snapshot_if_available(unet, optimizer, lr_scheduler, scaler) -> 
     if not (lora_file.exists() and state_file.exists()):
         return 0
 
+    state_payload = torch.load(state_file, map_location="cpu", weights_only=False)
+    saved_epochs = state_payload.get("num_epochs", None)
+    saved_lr = state_payload.get("learning_rate", None)
+
+    if saved_epochs != NUM_EPOCHS or saved_lr != LEARNING_RATE:
+        print(
+            f"\n⚠️  Found previous resume state (Epochs={saved_epochs}, LR={saved_lr}) that differs from "
+            f"current config (Epochs={NUM_EPOCHS}, LR={LEARNING_RATE}). Starting cleanly from Step 0!\n",
+            flush=True
+        )
+        return 0
+
     print(f"\n♻️  FOUND SAVED RESUME STATE AT: {LATEST_RESUME_DIR}", flush=True)
     peft_sd = load_file(str(lora_file))
     try:
@@ -190,12 +214,10 @@ def load_resume_snapshot_if_available(unet, optimizer, lr_scheduler, scaler) -> 
     except Exception:
         unet.load_state_dict(peft_sd, strict=False)
 
-    # Ensure trainable LoRA parameters remain float32
     for param in unet.parameters():
         if param.requires_grad:
             param.data = param.data.to(torch.float32)
 
-    state_payload = torch.load(state_file, map_location="cpu", weights_only=False)
     optimizer.load_state_dict(state_payload["optimizer"])
     lr_scheduler.load_state_dict(state_payload["lr_scheduler"])
     scaler.load_state_dict(state_payload["scaler"])
@@ -298,13 +320,13 @@ def main():
     if not MANIFEST_CSV.exists():
         raise FileNotFoundError(f"Cached manifest CSV not found: {MANIFEST_CSV}")
 
-    print("=" * 95, flush=True)
-    print(f"🚀 INITIALIZING FULL SDXL JEWELRY LORA TRAINER (4,273 IMAGES | {NUM_EPOCHS} EPOCHS)", flush=True)
+    print("=" * 105, flush=True)
+    print(f"🚀 INITIALIZING PRECISION SDXL JEWELRY LORA TRAINER (4,273 IMAGES | {NUM_EPOCHS} EPOCHS | LR = {LEARNING_RATE:.1e})", flush=True)
     print(f"📁 Output Directory: {OUTPUT_DIR}", flush=True)
-    print("=" * 95, flush=True)
+    print("=" * 105, flush=True)
 
     # 1. Build Full Balanced Dataloader
-    dataloader, active_df = build_full_dataloader(MANIFEST_CSV)
+    dataloader, active_df, val_rows = build_full_dataloader(MANIFEST_CSV)
     steps_per_epoch = math.ceil(len(dataloader) / GRAD_ACCUM_STEPS)
     max_train_steps = NUM_EPOCHS * steps_per_epoch
 
@@ -379,15 +401,16 @@ def main():
         save_and_verify_lora(unet, OUTPUT_DIR, "gj_jewels_lora_final.safetensors")
         return
 
-    print(f"⚙️  Optimizer: AdamW8bit | Starting at Step: {global_step} -> Target Step: {max_train_steps}", flush=True)
-    print("=" * 95, flush=True)
+    print(f"⚙️  Optimizer: AdamW8bit | Peak LR: {LEARNING_RATE:.1e} | Starting Step: {global_step} -> Target Step: {max_train_steps}", flush=True)
+    print("=" * 105, flush=True)
 
-    # 6. Main Training Loop with Graceful Ctrl+C Resume Save
+    # 6. Main Training Loop (Line-by-Line Logging + Graceful Ctrl+C Resume Save)
     unet.train()
     accum_loss = 0.0
     micro_step = 0
     t_start = time.time()
     start_step = global_step
+    loss_history = deque(maxlen=50)
 
     try:
         while global_step < max_train_steps:
@@ -447,32 +470,34 @@ def main():
 
                     global_step += 1
                     current_epoch = min(NUM_EPOCHS, (global_step - 1) // steps_per_epoch + 1)
+                    loss_history.append(accum_loss)
+                    avg50_loss = sum(loss_history) / len(loss_history)
 
-                    if global_step % 25 == 0 or global_step == start_step + 1:
-                        vram_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
-                        elapsed = time.time() - t_start
-                        steps_done = max(1, global_step - start_step)
-                        sec_per_step = elapsed / steps_done
-                        eta_hrs = ((max_train_steps - global_step) * sec_per_step) / 3600.0
-                        curr_lr = lr_scheduler.get_last_lr()[0]
+                    vram_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+                    elapsed = time.time() - t_start
+                    steps_done = max(1, global_step - start_step)
+                    sec_per_step = elapsed / steps_done
+                    eta_hrs = ((max_train_steps - global_step) * sec_per_step) / 3600.0
+                    curr_lr = lr_scheduler.get_last_lr()[0]
 
-                        print(
-                            f"Epoch [{current_epoch}/{NUM_EPOCHS}] | Step [{global_step}/{max_train_steps}] | "
-                            f"Loss: {accum_loss:.4f} | LR: {curr_lr:.2e} | VRAM: {vram_gb:.2f} GB | "
-                            f"{sec_per_step:.2f}s/step | ETA: {eta_hrs:.2f}h",
-                            flush=True
-                        )
+                    # Print EVERY single optimizer step line-by-line
+                    print(
+                        f"Epoch [{current_epoch}/{NUM_EPOCHS}] | Step [{global_step}/{max_train_steps}] | "
+                        f"Loss: {accum_loss:.4f} (Avg50: {avg50_loss:.4f}) | LR: {curr_lr:.2e} | "
+                        f"VRAM: {vram_gb:.2f} GB | {sec_per_step:.2f}s/step | ETA: {eta_hrs:.2f}h",
+                        flush=True
+                    )
                     accum_loss = 0.0
 
                     # Save Checkpoint + Auto-Resume State + Validation Image every 1,000 steps
                     if global_step % SAVE_AND_VAL_EVERY_STEPS == 0:
-                        print("-" * 95, flush=True)
-                        ckpt_name = f"gj_jewels_lora_step_{global_step:04d}.safetensors"
+                        print("-" * 105, flush=True)
+                        ckpt_name = f"gj_jewels_lora_step_{global_step:05d}.safetensors"
                         save_and_verify_lora(unet, CHECKPOINT_DIR, ckpt_name)
                         save_resume_snapshot(unet, optimizer, lr_scheduler, scaler, global_step, reason=f"step_{global_step}")
-                        val_row = active_df.iloc[global_step % len(active_df)]
-                        render_validation_preview(unet, val_row, SAMPLES_DIR / f"val_step_{global_step:04d}.png")
-                        print("-" * 95, flush=True)
+                        val_idx = (global_step // SAVE_AND_VAL_EVERY_STEPS) % len(val_rows)
+                        render_validation_preview(unet, val_rows[val_idx], SAMPLES_DIR / f"val_step_{global_step:05d}.png")
+                        print("-" * 105, flush=True)
 
                     if global_step >= max_train_steps:
                         break
@@ -485,17 +510,17 @@ def main():
         return
 
     # 7. Final Standalone Model Export & Verification
-    print("\n" + "=" * 95, flush=True)
+    print("\n" + "=" * 105, flush=True)
     final_name = "gj_jewels_lora_final.safetensors"
     save_and_verify_lora(unet, OUTPUT_DIR, final_name)
     save_resume_snapshot(unet, optimizer, lr_scheduler, scaler, global_step, reason="final_complete")
-    render_validation_preview(unet, active_df.iloc[0], SAMPLES_DIR / "final_preview.png")
-    print("=" * 95, flush=True)
+    render_validation_preview(unet, val_rows[0], SAMPLES_DIR / "final_preview.png")
+    print("=" * 105, flush=True)
     print(f"🎉 FULL {NUM_EPOCHS}-EPOCH SDXL LORA TRAINING COMPLETE ({global_step} STEPS)!", flush=True)
     print(f"   • Final Standalone LoRA: {OUTPUT_DIR / final_name}", flush=True)
     print(f"   • Checkpoints Folder:    {CHECKPOINT_DIR}", flush=True)
     print(f"   • Final Preview Image:   {SAMPLES_DIR / 'final_preview.png'}", flush=True)
-    print("=" * 95, flush=True)
+    print("=" * 105, flush=True)
 
 if __name__ == "__main__":
     main()
